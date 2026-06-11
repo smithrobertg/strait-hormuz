@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Strait of Hormuz — Blockade</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #06121d; color: #cfe8f5;
+    font-family: "Menlo", "Consolas", monospace; overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: min(1280px, 100vw); margin: 0 auto; }
+  canvas { display: block; width: 100%; height: auto; cursor: crosshair; background: #0a2a3d; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0; height: 52px;
+    display: flex; align-items: center; gap: 18px; padding: 0 14px;
+    background: linear-gradient(#04101acc, #04101a00);
+    pointer-events: none; font-size: 14px;
+  }
+  #hud .stat b { color: #ffd76b; }
+  #hud .danger b { color: #ff7b6b; }
+  #weapons { display: flex; gap: 8px; pointer-events: auto; margin-left: auto; }
+  .wbtn {
+    border: 1px solid #2c5e7a; background: #0c2536; color: #cfe8f5;
+    padding: 6px 12px; font: inherit; cursor: pointer; border-radius: 3px;
+  }
+  .wbtn.sel { background: #1d5e80; border-color: #6bd0ff; color: #fff; }
+  .wbtn .ammo { color: #ffd76b; }
+  #overlay {
+    position: absolute; inset: 0; display: none; align-items: center;
+    justify-content: center; flex-direction: column; gap: 14px;
+    background: #04101adb; text-align: center;
+  }
+  #overlay h1 { color: #ff7b6b; font-size: 42px; margin: 0; letter-spacing: 3px; }
+  #overlay h1.win { color: #6bd0ff; }
+  #overlay p { margin: 0; font-size: 16px; line-height: 1.7; }
+  #overlay button {
+    margin-top: 10px; font: inherit; font-size: 18px; padding: 10px 26px;
+    background: #1d5e80; color: #fff; border: 1px solid #6bd0ff;
+    border-radius: 3px; cursor: pointer;
+  }
+  #intro {
+    position: absolute; bottom: 8px; left: 0; right: 0; text-align: center;
+    font-size: 12px; color: #7fa8bd; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="hud">
+    <span class="stat">SCORE <b id="score">0</b></span>
+    <span class="stat">SUNK <b id="sunk">0</b></span>
+    <span class="stat danger">BREACHES <b id="breach">0 / 10</b></span>
+    <span class="stat">TIME <b id="time">0:00</b></span>
+    <div id="weapons">
+      <button class="wbtn sel" id="b0">[1] MISSILE <span class="ammo" id="a0">16</span></button>
+      <button class="wbtn" id="b1">[2] TORPEDO <span class="ammo" id="a1">8</span></button>
+      <button class="wbtn" id="b2">[3] MINE <span class="ammo" id="a2">16</span></button>
+      <button class="wbtn" id="bp">[P] PAUSE</button>
+    </div>
+  </div>
+  <div id="intro">1/2/3 select weapon &nbsp;·&nbsp; click water to fire / lay mine &nbsp;·&nbsp; missiles need lead, torpedoes run from the sub, mines wait &nbsp;·&nbsp; 10 breaches and the blockade fails</div>
+  <div id="overlay">
+    <h1 id="ovTitle">BLOCKADE BROKEN</h1>
+    <p id="ovStats"></p>
+    <button id="restart">RESTART</button>
+  </div>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById("game");
+const cx = cv.getContext("2d");
+const W = cv.width, H = cv.height;
+
+/* ---------------- geography ---------------- */
+const IRAN = [[0,0],[1280,0],[1280,148],[1080,172],[920,138],[760,168],[560,132],[380,168],[200,128],[60,158],[0,140]];
+const MUSANDAM = [[508,720],[548,572],[592,492],[648,458],[700,472],[742,548],[786,648],[812,720]];
+const UAE = [[0,720],[0,648],[160,664],[320,696],[440,720]];
+const OMAN = [[860,720],[1010,656],[1280,606],[1280,720]];
+const LAND = [IRAN, MUSANDAM, UAE, OMAN];
+
+function inPoly(p, x, y) {
+  let inside = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+    if ((p[i][1] > y) !== (p[j][1] > y) &&
+        x < (p[j][0] - p[i][0]) * (y - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0])
+      inside = !inside;
+  }
+  return inside;
+}
+const isLand = (x, y) => LAND.some(p => inPoly(p, x, y));
+
+/* shipping lanes: eastbound (out to Gulf of Oman) and westbound (inbound) */
+const LANE_E = [[-90,392],[240,344],[470,296],[650,268],[850,298],[1060,358],[1380,432]];
+const LANE_W = [[1380,372],[1060,308],[850,248],[650,218],[470,246],[240,294],[-90,342]];
+function buildLane(pts) {
+  const seg = [], cum = [0];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const dx = pts[i+1][0]-pts[i][0], dy = pts[i+1][1]-pts[i][1];
+    seg.push(Math.hypot(dx, dy));
+    cum.push(cum[i] + seg[i]);
+  }
+  return { pts, seg, cum, len: cum[cum.length-1] };
+}
+const LANES = [buildLane(LANE_E), buildLane(LANE_W)];
+function laneAt(lane, d) {
+  const { pts, seg, cum } = lane;
+  let i = 0;
+  while (i < seg.length - 1 && d > cum[i+1]) i++;
+  const t = Math.min(1, Math.max(0, (d - cum[i]) / seg[i]));
+  const x = pts[i][0] + (pts[i+1][0]-pts[i][0]) * t;
+  const y = pts[i][1] + (pts[i+1][1]-pts[i][1]) * t;
+  const ang = Math.atan2(pts[i+1][1]-pts[i][1], pts[i+1][0]-pts[i][0]);
+  return { x, y, ang };
+}
+
+const SITES = [{x:320,y:128},{x:940,y:142}];   // coastal missile batteries
+const SUBS = [{ x: 432, y: 524 }, { x: 985, y: 516 }];  // submarines on patrol
+
+/* ---------------- state ---------------- */
+let ships, missiles, torpedoes, mines, blasts, particles, wakes;
+let score, sunkCount, breaches, elapsed, spawnTimer, gameOver;
+let ammo, regen;
+let weapon = 0;
+let paused = false;
+const AMMO_MAX = [16, 8, 16];
+const REGEN_T  = [0.5, 1.5, 1.5];
+const MINE_ACTIVE_MAX = 24;
+
+function reset() {
+  ships = []; missiles = []; torpedoes = []; mines = [];
+  blasts = []; particles = []; wakes = [];
+  score = 0; sunkCount = 0; breaches = 0; elapsed = 0;
+  spawnTimer = 1.2; gameOver = false;
+  ammo = [16, 8, 16]; regen = [0, 0, 0];
+  paused = false;
+  const bp = document.getElementById("bp");
+  bp.textContent = "[P] PAUSE"; bp.classList.remove("sel");
+  document.getElementById("overlay").style.display = "none";
+}
+
+/* ---------------- audio ---------------- */
+let AC = null;
+function audio() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  return AC;
+}
+function sfxBoom(big) {
+  try {
+    const ac = audio(), dur = big ? 1.1 : 0.5;
+    const buf = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++)
+      d[i] = (Math.random()*2-1) * Math.pow(1 - i/d.length, 2.2);
+    const src = ac.createBufferSource(); src.buffer = buf;
+    const f = ac.createBiquadFilter(); f.type = "lowpass";
+    f.frequency.setValueAtTime(big ? 900 : 1600, ac.currentTime);
+    f.frequency.exponentialRampToValueAtTime(80, ac.currentTime + dur);
+    const g = ac.createGain(); g.gain.value = big ? 0.55 : 0.3;
+    src.connect(f); f.connect(g); g.connect(ac.destination); src.start();
+  } catch (e) {}
+}
+function sfxLaunch() {
+  try {
+    const ac = audio();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = "sawtooth";
+    o.frequency.setValueAtTime(220, ac.currentTime);
+    o.frequency.exponentialRampToValueAtTime(900, ac.currentTime + 0.35);
+    g.gain.setValueAtTime(0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.4);
+    o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.45);
+  } catch (e) {}
+}
+
+/* ---------------- spawning ---------------- */
+function spawnShip() {
+  const laneIdx = Math.random() < 0.5 ? 0 : 1;
+  const lng = Math.random() < 0.32;
+  const ramp = 1 + Math.min(1.2, elapsed / 240);
+  ships.push({
+    lane: laneIdx, dist: 0,
+    speed: (lng ? 18 + Math.random()*8 : 28 + Math.random()*14) * ramp,
+    type: lng ? "LNG" : "CARGO",
+    hp: lng ? 140 : 80, maxHp: lng ? 140 : 80,
+    len: lng ? 52 : 40, beam: lng ? 15 : 11,
+    off: (Math.random()*2-1) * 14,
+    sinking: 0, x: 0, y: 0, ang: 0,
+  });
+}
+
+/* ---------------- combat ---------------- */
+function explode(x, y, r, dmg, big) {
+  blasts.push({ x, y, r: 4, max: r, t: 0, dur: big ? 0.9 : 0.55 });
+  for (let i = 0; i < (big ? 46 : 22); i++) {
+    const a = Math.random()*Math.PI*2, s = 40 + Math.random()*(big?220:140);
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - 30,
+      t: 0, dur: 0.5 + Math.random()*0.7, c: Math.random()<0.5 ? "#ffd76b" : "#ff7b3d" });
+  }
+  sfxBoom(big);
+  for (const s of ships) {
+    if (s.sinking) continue;
+    const d = Math.hypot(s.x - x, s.y - y);
+    if (d < r + s.len/2) {
+      s.hp -= dmg * Math.max(0.35, 1 - d / (r + s.len/2));
+      if (s.hp <= 0) sink(s);
+    }
+  }
+}
+function sink(s) {
+  s.sinking = 0.0001;
+  sunkCount++;
+  score += s.type === "LNG" ? 250 : 100;
+  if (s.type === "LNG") {           // gas carrier goes up — secondary blast
+    blasts.push({ x: s.x, y: s.y, r: 6, max: 95, t: 0, dur: 1.0 });
+    sfxBoom(true);
+    for (const o of ships) {
+      if (o === s || o.sinking) continue;
+      const d = Math.hypot(o.x - s.x, o.y - s.y);
+      if (d < 95) { o.hp -= 80 * (1 - d/95); if (o.hp <= 0) sink(o); }
+    }
+  }
+}
+
+function fire(mx, my) {
+  if (gameOver || paused) return;
+  if (ammo[weapon] <= 0) return;
+  if (weapon === 0) {                                   // missile
+    let site = SITES[0];
+    if (Math.hypot(SITES[1].x-mx, SITES[1].y-my) < Math.hypot(site.x-mx, site.y-my)) site = SITES[1];
+    const d = Math.hypot(mx-site.x, my-site.y);
+    missiles.push({ x: site.x, y: site.y, sx: site.x, sy: site.y,
+      tx: mx, ty: my, t: 0, dur: d / 580 });
+    ammo[0]--; sfxLaunch();
+  } else if (weapon === 1) {                            // torpedo
+    let sub = SUBS[0];
+    if (Math.hypot(SUBS[1].x-mx, SUBS[1].y-my) < Math.hypot(sub.x-mx, sub.y-my)) sub = SUBS[1];
+    const a = Math.atan2(my - sub.y, mx - sub.x);
+    torpedoes.push({ x: sub.x, y: sub.y, a, run: 0, max: 980 });
+    ammo[1]--; sfxLaunch();
+  } else {                                              // mine
+    if (isLand(mx, my) || my < 185) return;
+    if (mines.length >= MINE_ACTIVE_MAX) return;
+    mines.push({ x: mx, y: my, bob: Math.random()*6.28 });
+    ammo[2]--;
+  }
+}
+
+/* ---------------- update ---------------- */
+function update(dt) {
+  elapsed += dt;
+  for (let w = 0; w < 3; w++) {
+    if (ammo[w] < AMMO_MAX[w]) {
+      regen[w] += dt;
+      if (regen[w] >= REGEN_T[w]) { regen[w] = 0; ammo[w]++; }
+    } else regen[w] = 0;
+  }
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnShip();
+    spawnTimer = Math.max(1.4, 3.6 - elapsed / 60) * (0.7 + Math.random()*0.6);
+  }
+
+  for (let i = ships.length - 1; i >= 0; i--) {
+    const s = ships[i];
+    if (s.sinking) {
+      s.sinking += dt;
+      if (s.sinking > 2.6) ships.splice(i, 1);
+      continue;
+    }
+    s.dist += s.speed * dt;
+    const lane = LANES[s.lane];
+    const p = laneAt(lane, s.dist);
+    s.x = p.x + Math.cos(p.ang + Math.PI/2) * s.off;
+    s.y = p.y + Math.sin(p.ang + Math.PI/2) * s.off;
+    s.ang = p.ang;
+    if (Math.random() < dt * 8)
+      wakes.push({ x: s.x - Math.cos(s.ang)*s.len/2, y: s.y - Math.sin(s.ang)*s.len/2, t: 0, dur: 2.2 });
+    if (s.dist > lane.len) {                       // got through
+      ships.splice(i, 1);
+      breaches++;
+      if (breaches >= 10) endGame();
+      continue;
+    }
+    for (let m = mines.length - 1; m >= 0; m--) {  // mine contact
+      if (Math.hypot(s.x - mines[m].x, s.y - mines[m].y) < s.len/2 + 9) {
+        const mn = mines.splice(m, 1)[0];
+        explode(mn.x, mn.y, 46, 200, false);
+        break;
+      }
+    }
+  }
+
+  for (let i = missiles.length - 1; i >= 0; i--) {
+    const m = missiles[i];
+    m.t += dt;
+    const k = Math.min(1, m.t / m.dur);
+    m.x = m.sx + (m.tx - m.sx) * k;
+    m.y = m.sy + (m.ty - m.sy) * k - Math.sin(k * Math.PI) * 60;  // arc
+    particles.push({ x: m.x, y: m.y, vx: 0, vy: 0, t: 0, dur: 0.35, c: "#c9d8e0" });
+    if (k >= 1) { missiles.splice(i, 1); explode(m.tx, m.ty, 38, 95, false); }
+  }
+
+  for (let i = torpedoes.length - 1; i >= 0; i--) {
+    const t = torpedoes[i];
+    const step = 175 * dt;
+    t.x += Math.cos(t.a) * step; t.y += Math.sin(t.a) * step; t.run += step;
+    if (Math.random() < dt * 14)
+      wakes.push({ x: t.x, y: t.y, t: 0, dur: 1.4 });
+    let done = t.run > t.max || isLand(t.x, t.y) || t.x < -20 || t.x > W+20 || t.y > H+20;
+    for (const s of ships) {
+      if (s.sinking) continue;
+      if (Math.hypot(s.x - t.x, s.y - t.y) < s.len/2 + 7) {
+        explode(t.x, t.y, 42, 170, false);
+        done = true; break;
+      }
+    }
+    if (done) torpedoes.splice(i, 1);
+  }
+
+  for (let i = blasts.length - 1; i >= 0; i--) {
+    const b = blasts[i]; b.t += dt;
+    b.r = b.max * Math.min(1, b.t / (b.dur * 0.6));
+    if (b.t > b.dur) blasts.splice(i, 1);
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i]; p.t += dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 60 * dt;
+    if (p.t > p.dur) particles.splice(i, 1);
+  }
+  for (let i = wakes.length - 1; i >= 0; i--) {
+    wakes[i].t += dt;
+    if (wakes[i].t > wakes[i].dur) wakes.splice(i, 1);
+  }
+}
+
+function endGame() {
+  gameOver = true;
+  const ov = document.getElementById("overlay");
+  document.getElementById("ovTitle").textContent = "BLOCKADE BROKEN";
+  document.getElementById("ovTitle").className = "";
+  document.getElementById("ovStats").innerHTML =
+    `10 tankers made it through the strait.<br>` +
+    `Final score <b style="color:#ffd76b">${score}</b> · ships sunk ${sunkCount} · ` +
+    `held the line for ${fmtTime(elapsed)}`;
+  ov.style.display = "flex";
+}
+const fmtTime = t => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,"0")}`;
+
+/* ---------------- render ---------------- */
+let mouse = { x: -100, y: -100 };
+function draw() {
+  // water
+  const g = cx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b3149"); g.addColorStop(1, "#082539");
+  cx.fillStyle = g; cx.fillRect(0, 0, W, H);
+
+  // lane guides
+  cx.setLineDash([10, 14]);
+  cx.lineWidth = 1; cx.strokeStyle = "#1d4a63";
+  for (const lane of LANES) {
+    cx.beginPath();
+    lane.pts.forEach((p, i) => i ? cx.lineTo(p[0], p[1]) : cx.moveTo(p[0], p[1]));
+    cx.stroke();
+  }
+  cx.setLineDash([]);
+
+  // wakes
+  for (const w of wakes) {
+    const k = w.t / w.dur;
+    cx.strokeStyle = `rgba(190,225,240,${0.35*(1-k)})`;
+    cx.beginPath(); cx.arc(w.x, w.y, 2 + k*10, 0, 6.28); cx.stroke();
+  }
+
+  // land
+  for (const poly of LAND) {
+    cx.beginPath();
+    poly.forEach((p, i) => i ? cx.lineTo(p[0], p[1]) : cx.moveTo(p[0], p[1]));
+    cx.closePath();
+    cx.fillStyle = "#21343a"; cx.fill();
+    cx.strokeStyle = "#3d5c60"; cx.lineWidth = 2; cx.stroke();
+  }
+  cx.fillStyle = "#5d7d84"; cx.font = "13px monospace";
+  cx.fillText("I R A N", 590, 70);
+  cx.fillText("MUSANDAM", 610, 660);
+  cx.fillText("U A E", 120, 700);
+  cx.fillText("O M A N", 1100, 690);
+  cx.fillStyle = "#33606f"; cx.font = "italic 12px monospace";
+  cx.fillText("Persian Gulf →", 30, 300);
+  cx.fillText("→ Gulf of Oman", 1110, 480);
+
+  // missile sites
+  for (const s of SITES) {
+    cx.fillStyle = "#ffd76b";
+    cx.beginPath();
+    cx.moveTo(s.x, s.y - 9); cx.lineTo(s.x - 8, s.y + 6); cx.lineTo(s.x + 8, s.y + 6);
+    cx.closePath(); cx.fill();
+    cx.strokeStyle = "#8a7434"; cx.stroke();
+  }
+  // submarines
+  for (const sub of SUBS) {
+    cx.save(); cx.translate(sub.x, sub.y);
+    cx.fillStyle = "#39535e";
+    cx.beginPath(); cx.ellipse(0, 0, 22, 7, 0, 0, 6.28); cx.fill();
+    cx.fillRect(-5, -12, 10, 7);
+    cx.strokeStyle = "#6b94a3"; cx.stroke();
+    cx.restore();
+  }
+
+  // mines
+  for (const m of mines) {
+    const bob = Math.sin(m.bob + elapsed * 2) * 1.5;
+    cx.fillStyle = "#22343c";
+    cx.beginPath(); cx.arc(m.x, m.y + bob, 6, 0, 6.28); cx.fill();
+    cx.strokeStyle = "#ff7b6b"; cx.lineWidth = 1.5; cx.stroke();
+    for (let i = 0; i < 6; i++) {
+      const a = i * Math.PI / 3;
+      cx.beginPath();
+      cx.moveTo(m.x + Math.cos(a)*6, m.y + bob + Math.sin(a)*6);
+      cx.lineTo(m.x + Math.cos(a)*9, m.y + bob + Math.sin(a)*9);
+      cx.stroke();
+    }
+  }
+
+  // ships
+  for (const s of ships) {
+    cx.save();
+    cx.translate(s.x, s.y);
+    cx.rotate(s.ang + (s.sinking ? s.sinking * 0.25 : 0));
+    cx.globalAlpha = s.sinking ? Math.max(0, 1 - s.sinking / 2.6) : 1;
+    const L = s.len, B = s.beam;
+    cx.fillStyle = s.type === "LNG" ? "#b84d3a" : "#3a6f8f";
+    cx.beginPath();
+    cx.moveTo(L/2, 0); cx.lineTo(L/2 - 9, -B/2); cx.lineTo(-L/2, -B/2);
+    cx.lineTo(-L/2, B/2); cx.lineTo(L/2 - 9, B/2);
+    cx.closePath(); cx.fill();
+    cx.strokeStyle = "#0d1d26"; cx.lineWidth = 1.5; cx.stroke();
+    if (s.type === "LNG") {                       // spherical gas tanks
+      cx.fillStyle = "#e8d9c4";
+      for (let i = -1; i <= 1; i++) {
+        cx.beginPath(); cx.arc(i * L * 0.22, 0, B * 0.34, 0, 6.28); cx.fill();
+      }
+    } else {                                      // containers
+      cx.fillStyle = "#cfa14a";
+      cx.fillRect(-L*0.32, -B*0.28, L*0.5, B*0.56);
+    }
+    cx.fillStyle = "#dde7ec";
+    cx.fillRect(-L/2 + 3, -B*0.3, 7, B*0.6);      // bridge aft
+    if (!s.sinking && s.hp < s.maxHp) {           // damage bar
+      cx.rotate(-(s.ang)); cx.globalAlpha = 0.9;
+      cx.fillStyle = "#08141c"; cx.fillRect(-16, -B - 14, 32, 4);
+      cx.fillStyle = "#ff7b6b"; cx.fillRect(-16, -B - 14, 32 * s.hp / s.maxHp, 4);
+    }
+    if (s.sinking) {                              // smoke
+      cx.rotate(-(s.ang));
+      cx.fillStyle = `rgba(40,40,45,${0.5 * (1 - s.sinking/2.6)})`;
+      cx.beginPath(); cx.arc(0, -s.sinking * 14, 8 + s.sinking * 9, 0, 6.28); cx.fill();
+    }
+    cx.restore();
+  }
+
+  // missiles
+  for (const m of missiles) {
+    const a = Math.atan2(m.ty - m.sy, m.tx - m.sx);
+    cx.save(); cx.translate(m.x, m.y); cx.rotate(a);
+    cx.fillStyle = "#ffe9a8";
+    cx.beginPath(); cx.moveTo(7, 0); cx.lineTo(-6, -3); cx.lineTo(-6, 3);
+    cx.closePath(); cx.fill();
+    cx.restore();
+  }
+  // torpedoes
+  for (const t of torpedoes) {
+    cx.save(); cx.translate(t.x, t.y); cx.rotate(t.a);
+    cx.fillStyle = "#9fd6e8"; cx.fillRect(-7, -2, 14, 4);
+    cx.restore();
+  }
+  // particles & blasts
+  for (const p of particles) {
+    cx.globalAlpha = Math.max(0, 1 - p.t / p.dur);
+    cx.fillStyle = p.c;
+    cx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  cx.globalAlpha = 1;
+  for (const b of blasts) {
+    const k = b.t / b.dur;
+    cx.strokeStyle = `rgba(255,180,90,${1 - k})`;
+    cx.lineWidth = 3;
+    cx.beginPath(); cx.arc(b.x, b.y, b.r, 0, 6.28); cx.stroke();
+    cx.fillStyle = `rgba(255,120,50,${0.35 * (1 - k)})`;
+    cx.beginPath(); cx.arc(b.x, b.y, b.r * 0.7, 0, 6.28); cx.fill();
+  }
+  cx.lineWidth = 1;
+
+  // paused indicator
+  if (paused && !gameOver) {
+    cx.fillStyle = "rgba(4,16,26,0.55)";
+    cx.fillRect(0, 0, W, H);
+    cx.fillStyle = "#cfe8f5"; cx.font = "bold 40px monospace";
+    cx.textAlign = "center";
+    cx.fillText("PAUSED", W/2, H/2);
+    cx.font = "14px monospace";
+    cx.fillText("press P to resume", W/2, H/2 + 32);
+    cx.textAlign = "left";
+  }
+
+  // aim preview
+  if (!gameOver && !paused && mouse.x > 0) {
+    if (weapon === 0) {
+      cx.strokeStyle = "rgba(255,215,107,0.5)";
+      cx.beginPath(); cx.arc(mouse.x, mouse.y, 38, 0, 6.28); cx.stroke();
+      cx.beginPath();
+      cx.moveTo(mouse.x - 10, mouse.y); cx.lineTo(mouse.x + 10, mouse.y);
+      cx.moveTo(mouse.x, mouse.y - 10); cx.lineTo(mouse.x, mouse.y + 10);
+      cx.stroke();
+    } else if (weapon === 1) {
+      let sub = SUBS[0];
+      if (Math.hypot(SUBS[1].x-mouse.x, SUBS[1].y-mouse.y) < Math.hypot(sub.x-mouse.x, sub.y-mouse.y)) sub = SUBS[1];
+      cx.strokeStyle = "rgba(159,214,232,0.35)";
+      cx.setLineDash([4, 8]);
+      cx.beginPath(); cx.moveTo(sub.x, sub.y); cx.lineTo(mouse.x, mouse.y); cx.stroke();
+      cx.setLineDash([]);
+    } else {
+      const ok = !isLand(mouse.x, mouse.y) && mouse.y >= 185 && mines.length < MINE_ACTIVE_MAX;
+      cx.strokeStyle = ok ? "rgba(255,123,107,0.7)" : "rgba(120,120,120,0.5)";
+      cx.beginPath(); cx.arc(mouse.x, mouse.y, 9, 0, 6.28); cx.stroke();
+    }
+  }
+
+  // HUD text
+  document.getElementById("score").textContent = score;
+  document.getElementById("sunk").textContent = sunkCount;
+  document.getElementById("breach").textContent = breaches + " / 10";
+  document.getElementById("time").textContent = fmtTime(elapsed);
+  for (let i = 0; i < 3; i++) {
+    document.getElementById("a" + i).textContent = ammo[i];
+    document.getElementById("b" + i).classList.toggle("sel", weapon === i);
+  }
+}
+
+/* ---------------- input & loop ---------------- */
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+cv.addEventListener("mousemove", e => { mouse = canvasPos(e); });
+cv.addEventListener("mousedown", e => { const p = canvasPos(e); fire(p.x, p.y); });
+function togglePause() {
+  if (gameOver) return;
+  paused = !paused;
+  document.getElementById("bp").textContent = paused ? "[P] RESUME" : "[P] PAUSE";
+  document.getElementById("bp").classList.toggle("sel", paused);
+}
+window.addEventListener("keydown", e => {
+  if (e.key === "1") weapon = 0;
+  if (e.key === "2") weapon = 1;
+  if (e.key === "3") weapon = 2;
+  if (e.key === "p" || e.key === "P") togglePause();
+});
+document.getElementById("bp").addEventListener("click", togglePause);
+for (let i = 0; i < 3; i++)
+  document.getElementById("b" + i).addEventListener("click", () => { weapon = i; });
+document.getElementById("restart").addEventListener("click", reset);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!gameOver && !paused) update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
